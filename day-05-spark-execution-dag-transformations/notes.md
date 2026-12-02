@@ -1,12 +1,10 @@
 # Day 5 — Spark Execution: DAG, Lazy Evaluation, Transformations, and Physical Plans
 
-> ⚠️ **Correction notice:** This version fixes two issues found in an earlier draft: (1) the "Key symbols in physical plans" table incorrectly defined the `*` prefix as "column used in later stages (passed through shuffle)" — this directly contradicted Part 7 of the same document, which correctly identifies `*` as the whole-stage code generation marker; the table is now corrected to match. (2) The example formatted physical plan mixed up aggregate function names (`merged_sum` inside a `count` example) and showed three stacked `HashAggregate` nodes where real two-phase aggregation only has two (partial, pre-shuffle; final, post-shuffle) — the example is now accurate.
-
 ## Exam Objectives
 
-This day covers **Section 6: Cost & Performance Optimization (13%)** — specifically how Spark executes queries, where time is spent, and why some operations are expensive.
+This day covers **Section 6: Cost & Performance Optimization** of the Databricks Data Engineer Professional exam: how Spark executes queries, where time is spent, and why some operations are expensive. (Check the official exam guide for current section names and weights, since they get revised.)
 
-Key concepts: lazy evaluation, DAG formation, action vs transformation, wide vs narrow, physical plan reading.
+Key concepts: lazy evaluation, plan and DAG formation, action vs transformation, narrow vs wide, physical plan reading.
 
 ---
 
@@ -14,60 +12,67 @@ Key concepts: lazy evaluation, DAG formation, action vs transformation, wide vs 
 
 ### What It Means
 
-Spark transformations are **lazy** — they are recorded but not executed until an Action is called.
+Spark transformations are **lazy**: they are recorded as a plan but not executed until an **action** is called.
 
 ```python
-# No execution yet — just building the plan
+# No execution yet: just building the plan
 df = spark.read.parquet("/data/")
 df2 = df.filter(F.col("status") == "active")
-df3 = df2.groupBy("region").count()
+df3 = df2.groupBy("region").count()      # groupBy().count() is a TRANSFORMATION
 
-# NOW execution happens — action triggers the entire DAG
+# NOW execution happens: the action triggers the whole plan
 result = df3.collect()
 ```
 
+**Note:** `GroupedData.count()` (after `groupBy`) returns a DataFrame, so it is a transformation. `DataFrame.count()` (no groupBy) returns a number, so it is an action.
+
+**Nuance:** reading is not always fully lazy. Schema inference (`inferSchema` on CSV/JSON), file listing, and Delta snapshot loading can launch small jobs before your first real action.
+
 ### Why Lazy Evaluation Exists
 
-1. **Optimization opportunity:** Spark can see the entire transformation chain before executing, allowing it to optimize the physical plan.
-2. **Reduced data movement:** Filter pushdown, column pruning, and predicate pushdown reduce unnecessary data movement.
-3. **Fault tolerance:** Spark knows the full lineage of transformations — if a partition fails, it can recompute from the source.
+1. **Optimization opportunity:** Spark sees the whole transformation chain before running anything, so Catalyst can optimize the entire plan.
+2. **Less data read and moved:** column pruning, predicate/filter pushdown, and partition pruning reduce what is read and shuffled.
+3. **Efficient execution planning:** Spark can pipeline narrow operations into a single stage.
+
+(Lineage-based fault tolerance, recomputing a lost partition from its source, comes from Spark's RDD lineage model rather than from laziness itself.)
 
 ### Catalyst Optimizer
 
-The Catalyst Optimizer is Spark's query planning engine. It transforms the logical plan through multiple stages:
+Catalyst is Spark SQL's query planning engine. A query passes through these phases:
 
 ```
-User Code (Python/SQL)
+SQL / DataFrame code
     |
-Logical Plan (what you want to compute)
+Parsing            -> unresolved logical plan
     |
-Optimized Logical Plan (after rule-based optimizations)
+Analysis           -> resolved logical plan (tables/columns resolved via the catalog)
     |
-Physical Plan (how to compute it)
+Logical optimization  -> optimized logical plan (rule-based)
     |
-Selected Physical Plan (cost-based selection)
+Physical planning  -> one or more physical plans, chosen by planner strategies
     |
-Execution (on executors)
+Code generation / execution on executors
 ```
 
 **Key optimizations Catalyst applies:**
-- Filter pushdown (filter moves closer to source)
-- Column pruning (unused columns removed early)
-- Constant folding (2+2 -> 4 at plan time)
-- Predicate pushdown (filter conditions pushed to data sources)
-- Partition pruning (skip unnecessary partitions)
+- Filter/predicate pushdown (filters move toward, or into, the data source)
+- Column pruning (only needed columns are read)
+- Constant folding (`2 + 2` becomes `4` at plan time)
+- Partition pruning (skip partitions that can't match)
+- Join strategy selection (e.g. broadcast vs sort-merge)
+
+**Rule-based vs cost-based:** most of the above is **rule-based**. Physical planning mainly applies planner strategies. **Cost-based optimization (CBO)**, which uses table/column statistics for things like join reordering, is a separate feature that depends on collected statistics (off by default in OSS Spark). **Adaptive Query Execution (AQE)** then re-optimizes at runtime using actual shuffle statistics.
 
 ### When Lazy Evaluation Causes Confusion
 
 ```python
-# Common mistake: assuming write happens in order
 df = spark.read.parquet("/data/")
 df_filtered = df.filter(F.col("status") == "active")
-df_filtered.write.mode("overwrite").parquet("/output/")  # This IS an action — write triggers execution
-df_filtered.filter(F.col("amount") > 100).show()  # This is a SEPARATE action
+df_filtered.write.mode("overwrite").parquet("/output/")     # action -> Job A
+df_filtered.filter(F.col("amount") > 100).show()            # separate action -> Job B
 ```
 
-**Key insight:** Two actions = two independent Jobs. The filter() result is NOT cached between the write and the show() — unless you explicitly cache it.
+**Key insight:** two actions = two independent Jobs. Nothing is kept between them unless you explicitly `cache()`/`persist()`; the source is re-read and re-filtered.
 
 ---
 
@@ -75,74 +80,79 @@ df_filtered.filter(F.col("amount") > 100).show()  # This is a SEPARATE action
 
 ### Narrow Transformations
 
-A narrow transformation processes each partition independently — no data moves between executors.
+Each output partition depends on **one** input partition, so no data moves between executors.
 
 | Transformation | Why Narrow |
 |---|---|
 | filter() | Each row evaluated independently within its partition |
 | withColumn() | Column computed from values in the same row |
-| select() | Columns selected from same row |
-| drop() | Rows removed from same partition |
-| coalesce(n) where n < current | Local reduction of partitions |
+| select() | Projection of columns from the same row |
+| drop() | Removes **columns** (a projection) |
+| dropna() | Removes rows with nulls, decided row by row |
+| coalesce(n), n < current | Merges partitions locally without a full shuffle |
 
 **Properties:**
-- One input partition -> one output partition (in most cases)
+- Each output partition is computed from one input partition
 - No shuffle required
-- Stage boundary NOT created
+- Operations are pipelined within the same stage
 
 ### Wide Transformations
 
-A wide transformation requires data to move across executors — a shuffle.
+An output partition depends on data from **many** input partitions, so a shuffle is required.
 
 | Transformation | Why Wide |
 |---|---|
-| groupBy().count() | Must group rows by key across all partitions |
-| join() | Matching keys may be on different executors |
-| repartition(n) | Data must be redistributed across all partitions |
-| sort() | Global ordering requires all data on each executor |
-| distinct() | Must see all rows to detect duplicates |
-| aggregate() | Aggregation requires all values per key |
-| pivot() | Creates new columns from row values across partitions |
+| groupBy().agg() / count() | Rows with the same key must be brought together |
+| join() (sort-merge / shuffle-hash) | Matching keys may sit on different executors |
+| join() (broadcast hash join) | **Exception:** the small side is broadcast, so the big side is not shuffled |
+| repartition(n) / repartition(col) | Data is redistributed across partitions |
+| sort() / orderBy() | **Range partitioning:** a sampling job picks key ranges, and each output partition receives one range. No executor needs all the data. |
+| distinct() / dropDuplicates() | Duplicates must be found across all partitions |
+| pivot() | Implemented as a groupBy aggregation, so it shuffles |
 
 **Properties:**
-- One input partition -> multiple output partitions
-- Shuffle required (data written to disk, read across network)
-- **Stage boundary created**
+- An output partition can depend on many input partitions
+- Shuffle required (map output is written to local disk, then fetched over the network)
+- A stage boundary is created at each Exchange
 
 ### DAG Implications
 
 ```
-df.read() -> filter() -> withColumn()     [All same Stage — narrow]
-                                            |
-                                      [SHUFFLE] (Stage boundary)
-                                            |
-                                     groupBy() -> count()          [New Stage]
+read -> filter -> withColumn                 [Stage 0: narrow ops, pipelined]
+                     |
+                 [SHUFFLE / Exchange]        (stage boundary)
+                     |
+              final aggregation ...          [Stage 1]
 ```
 
-Stage 0 tasks produce shuffle output. Stage 1 tasks read that shuffle output.
+Stage 0 tasks write shuffle output. Stage 1 tasks read it.
 
 ---
 
-## Part 3 — The DAG (Directed Acyclic Graph)
+## Part 3 — Plans and the DAG
 
 ### How the DAG Forms
 
-The DAG is built by the SparkContext as it processes your transformation chain:
+Calling transformations only builds a **logical plan**; nothing is scheduled.
 
 ```python
-# Spark builds DAG like this:
-df.read.parquet()         # Node 1
-    .filter(...)           # Node 2 (depends on Node 1)
-    .withColumn(...)       # Node 3 (depends on Node 2)
-    .groupBy(...)          # Node 4 (depends on Node 3) -> SHUFFLE
-    .count()               # Node 5 (action, triggers execution)
+spark.read.parquet("/data/")   # plan node 1
+    .filter(...)               # plan node 2 (child: node 1)
+    .withColumn(...)           # plan node 3
+    .groupBy(...)              # plan node 4 (wide: needs a shuffle)
+    .count()                   # still a transformation, returns a DataFrame
+# Execution starts only when an action (collect, count(), write, ...) is called
 ```
 
-Each node is a transformation. Edges represent data dependencies.
+When an action runs:
+1. Catalyst produces the optimized physical plan.
+2. The plan is turned into an RDD lineage graph.
+3. The **DAGScheduler** splits that graph into **stages** at shuffle (wide-dependency) boundaries.
+4. The TaskScheduler launches one task per partition of each stage.
 
 ### Why It's a DAG (Not a Tree)
 
-Because a single partition can feed multiple downstream operations:
+A node can feed more than one downstream consumer:
 
 ```python
 df_filtered = df.filter(F.col("status") == "active")
@@ -151,20 +161,23 @@ df_b = df_filtered.groupBy("category").count()
 result = df_a.union(df_b).collect()
 ```
 
-The filter result is used by two different groupBy operations — a DAG, not a tree.
+Logically, `df_filtered` is shared by two branches, which is a DAG shape. **But** unless you cache it, Spark generally **re-executes the scan and filter for each branch**. Spark only reuses identical subtrees in specific cases (e.g. reused exchanges or subqueries). Use `cache()` if you want it computed once.
 
 ### DAG to Stages
 
-Spark optimizes the DAG to minimize shuffle boundaries. But every wide transformation (groupBy, join, repartition, sort, distinct) creates a stage boundary.
+**Rule of thumb:** a shuffle boundary (Exchange) = a new stage.
 
-**Rule:** A shuffle boundary = a new Stage.
+This is not absolute:
+- An Exchange can be **eliminated** when data is already suitably partitioned (e.g. bucketed tables, or successive operations on the same partitioning key).
+- Broadcast hash joins avoid shuffling the large side.
+- **AQE** can change join strategies, coalesce shuffle partitions, and split skewed partitions at runtime.
 
-### Reading the DAG in Spark UI
+### Reading the DAG in the Spark UI
 
-In the Spark UI Jobs -> Stages view:
-- Each box is a Stage
-- Lines between boxes are shuffle operations
-- Arrow direction shows data flow
+In the Jobs / Stages views:
+- Each **stage** is a box containing the pipelined operations (RDD/operator names) it runs
+- Edges show dependencies between stages, and a shuffle sits on each stage boundary
+- The SQL/DataFrame tab shows the physical plan with runtime metrics per operator
 
 ---
 
@@ -172,66 +185,75 @@ In the Spark UI Jobs -> Stages view:
 
 ### Physical Plan vs Logical Plan
 
-- **Logical Plan:** What you want to compute (declarative)
-- **Physical Plan:** How Spark will compute it (imperative)
+- **Logical plan:** *what* to compute (relational operators, independent of execution strategy)
+- **Physical plan:** *how* to compute it (chosen algorithms such as HashAggregate, SortMergeJoin, BroadcastHashJoin, and the Exchanges required)
+
+Both are trees of operators; the difference is the level of detail about execution.
 
 ### Reading explain() Output
 
 ```python
-df.groupBy("region").count().explain("formatted")
+df.groupBy("region").count().explain()
 ```
 
-The formatted output shows operators in execution order (bottom to top). Aggregations that require a shuffle are always split into two phases: a **partial** aggregation before the shuffle (pre-combines values within each input partition, reducing shuffle volume) and a **final** aggregation after the shuffle (combines the partial results per key):
+Read plans **bottom to top**: the scan runs first. An illustrative default-format plan (exact operators vary by version, source, and whether AQE/Photon is active):
 
 ```
 == Physical Plan ==
-* HashAggregate(keys=[region#1], functions=[count(1)])
+*(2) HashAggregate(keys=[region#1], functions=[count(1)])
 +- Exchange hashpartitioning(region#1, 200)
-   +- * HashAggregate(keys=[region#1], functions=[partial_count(1)])
-      +- * Scan parquet ...
+   +- *(1) HashAggregate(keys=[region#1], functions=[partial_count(1)])
+      +- *(1) ColumnarToRow
+         +- FileScan parquet [region#1] ...
 ```
 
-**Key symbols in physical plans:**
+- The aggregation is split into a **partial** aggregate (before the shuffle; pre-combines within each input partition to shrink shuffle volume) and a **final** aggregate (after the shuffle; merges partial results per key).
+- `*(1)` and `*(2)` are **different codegen stages**. Codegen cannot span an Exchange.
+- With AQE on (default on recent Spark/Databricks), `explain()` before execution wraps the plan in `AdaptiveSparkPlan isFinalPlan=false`; the final plan is only known after runtime statistics are available.
+- `explain("formatted")` prints a compact tree with **numbered operators** followed by a details section for each. It doesn't use the `*(n)` prefix.
+- Two-phase aggregation is the usual shape, but not universal: `count(distinct ...)` adds extra phases, and the Exchange can be skipped if data is already partitioned correctly.
 
-| Symbol | Meaning |
+**Key symbols and operators in physical plans:**
+
+| Symbol / Operator | Meaning |
 |---|---|
-| `*` (prefix) | **Whole-stage code generation** is active for this operator — Spark collapsed it (and often its neighbors) into a single generated JVM function for faster execution |
-| Exchange | Shuffle operation (new stage boundary) |
-| HashAggregate | Hash-based aggregation (used for groupBy); appears as `partial_*` before an Exchange and the plain function name after |
-| SortAggregate | Sort-based aggregation (used when hash not applicable) |
-| Scan | Reading data from storage |
-| BroadcastExchange | Broadcast join (small table sent to all executors) |
-| SortMergeJoin | Default join strategy for large tables |
+| `*(n)` prefix | **Whole-stage code generation** is active for this operator; `n` is the codegen stage id. Operators sharing an id are fused into one generated function. |
+| Exchange | Shuffle (stage boundary) |
+| BroadcastExchange | Operator that broadcasts the small side of a join to executors |
+| BroadcastHashJoin | The actual join used with a broadcast; no shuffle of the large side |
+| SortMergeJoin | Default join for large-large joins (both sides shuffled and sorted) |
+| HashAggregate | Hash-based aggregation (`partial_*` before an Exchange, plain function name after) |
+| ObjectHashAggregate | Hash aggregation for non-fixed-width buffers (e.g. `collect_list`) |
+| SortAggregate | Sort-based fallback when hash aggregation isn't applicable |
+| FileScan / Scan | Reading data from storage |
 | Filter | Predicate filter |
-| Project | Column selection (SELECT clause) |
-| TakeOrdered | Ordered result retrieval |
+| Project | Column selection/expressions |
+| TakeOrderedAndProject | `orderBy` + `limit`/`take`: each partition keeps only its top N, then results are merged (no full global sort) |
+| ColumnarToRow | Converts columnar batches (e.g. Parquet vectorized reader) to rows |
 
-**Exam trap:** Don't confuse the `*` prefix (whole-stage codegen) with anything about shuffle or column lineage — it purely indicates code-generation, and it can appear on operators both before and after an `Exchange`.
+**Databricks/Photon note:** everything above is OSS Spark. With Photon enabled, plans show Photon-specific operators, and Photon is a natively vectorized columnar engine.
+
+**Exam trap:** the `*` prefix means whole-stage codegen only. It says nothing about shuffle or column lineage, and it can appear on operators both before and after an Exchange (with different ids).
 
 ### Shuffle Write and Shuffle Read
 
-When a stage finishes, its output is written to disk (shuffle write) so the next stage can read it (shuffle read):
+When a stage finishes, its output is written to local disk (shuffle write) so the next stage can fetch it (shuffle read):
 
 ```
 Stage 0 (map tasks)
-  |
-  |-- Task 0: process partition 0 -> write to local disk
-  |-- Task 1: process partition 1 -> write to local disk
+  |-- Task 0: process partition 0 -> write shuffle data locally
+  |-- Task 1: process partition 1 -> write shuffle data locally
   ...
-  |
-  [Shuffle Write — data to disk, one file per partition]
-  |
-  [Network transfer — executors read their assigned shuffle partitions]
-  |
+  [Shuffle write: to executor-local disk]
+  [Network fetch: each reduce task pulls its segments from map outputs]
 Stage 1 (reduce tasks)
-  |
-  |-- Task 0: read shuffle output from Stage 0 tasks 0-N -> process
-  |-- Task 1: read shuffle output from Stage 0 tasks 0-N -> process
+  |-- Task 0: fetch its segment from every Stage 0 map output -> process
+  |-- Task 1: fetch its segment from every Stage 0 map output -> process
   ...
 ```
 
-**Shuffle write output:** One file per task, stored on the executor that ran the task.
-**Shuffle read input:** Each Stage 1 task reads from multiple Stage 0 tasks (all partitions that contribute to its keys).
+**Shuffle write output:** sort-based shuffle writes **one data file plus one index file per map task**. The data file contains a segment for each reducer partition, and the index file records where each segment starts.
+**Shuffle read input:** each reduce task fetches its own segment from **every** map task's output that contains data for it.
 
 ---
 
@@ -241,39 +263,39 @@ Stage 1 (reduce tasks)
 
 | Action | Behavior | Driver Memory Impact |
 |---|---|---|
-| collect() | Returns all rows to driver | HIGH — driver holds all data |
-| take(n) | Returns first n rows to driver | LOW |
-| head(n) | Returns first n rows | LOW |
-| count() | Returns count only | LOW |
+| collect() | Returns all rows to driver | HIGH |
+| toPandas() | Returns all rows to driver as a pandas DataFrame | HIGH |
+| take(n) / head(n) | Returns first n rows to driver | LOW (n small) |
 | first() | Returns first row | LOW |
-| show() | Prints to console | LOW |
+| DataFrame.count() | Returns a single number | LOW |
+| show() | Prints a small sample | LOW |
 | write | Writes to storage | LOW |
-| foreach(func) | Applies func to each row | Depends on func |
-| reduce(func) | Aggregates to single value | LOW |
+| foreach(func) | Applies func to each row on executors | Depends on func |
+| RDD.reduce(func) | Aggregates to a single value (RDD API) | LOW |
 
-### Actions That Create New Jobs
+For DataFrames, aggregation is done with `groupBy().agg(...)` (a transformation) or `df.agg(...)`, followed by an action.
 
-Each call to an action = one Job. Multiple actions = multiple independent Jobs.
+### Each Action = At Least One Job
+
+Each action launches at least one Job. Multiple actions = multiple independent Jobs. A single action can occasionally launch extra jobs (e.g. the sampling job for `sort`, or `take(n)` scanning incrementally).
 
 ```python
 df = spark.read.parquet("/data/")
 
-# Job 1
-count = df.count()
-
-# Job 2 (separate Job, re-reads data if not cached)
-avg = df.select(F.avg("amount")).collect()
-
-# Job 3
-df.write.mode("overwrite").parquet("/output/")
+count = df.count()                                   # Job 1
+avg = df.select(F.avg("amount")).collect()           # Job 2 (re-reads data if not cached)
+df.write.mode("overwrite").parquet("/output/")       # Job 3
 ```
 
-**Important:** If you need the same filtered data for multiple actions, cache it first:
+**If you reuse the same data across several actions**, consider caching it:
+
 ```python
 df_cached = df.filter(F.col("status") == "active").cache()
-df_cached.count()  # Job 1: reads, filters, caches
-df_cached.collect()  # Job 2: reads from cache, not from source
+df_cached.count()     # Job 1: reads, filters, populates the cache
+df_cached.collect()   # Job 2: reads from cache
 ```
+
+`cache()` is worth it only when the data is reused and fits reasonably in memory/disk. On Databricks, the **disk cache** already accelerates repeated reads of Parquet/Delta files, so Spark caching is not always needed.
 
 ---
 
@@ -282,7 +304,7 @@ df_cached.collect()  # Job 2: reads from cache, not from source
 ### How Spark SQL Processes a Query
 
 ```sql
-SELECT region, COUNT(*) as cnt
+SELECT region, COUNT(*) AS cnt
 FROM orders
 WHERE status = 'active'
 GROUP BY region
@@ -290,84 +312,101 @@ ORDER BY cnt DESC
 LIMIT 10
 ```
 
-**Execution stages:**
+**Execution phases:**
 
-1. **Parsing:** SQL string -> Abstract Syntax Tree (AST)
-2. **Analysis:** AST -> Logical Plan (resolve table/column references)
-3. **Optimization:** Logical Plan -> Optimized Logical Plan (Catalyst rules)
-4. **Cost Calculation:** Multiple physical plans generated, cost estimated
-5. **Plan Selection:** Cheapest physical plan selected
-6. **Execution:** Physical plan executed on executors
+1. **Parsing:** SQL string to an unresolved logical plan (AST)
+2. **Analysis:** resolve tables/columns/types against the catalog to produce a resolved logical plan
+3. **Logical optimization:** Catalyst rules produce the optimized logical plan
+4. **Physical planning:** planner strategies produce physical plan(s) and select one (cost-based choices apply in specific places, e.g. join reordering when statistics exist)
+5. **Code generation and execution:** whole-stage codegen, then tasks run on executors
+6. **Adaptive re-optimization (AQE):** as shuffle stages complete, the remaining plan is re-optimized with real statistics
 
-### Columnar Execution (Arrow)
+In this query, `ORDER BY ... LIMIT 10` is planned as `TakeOrderedAndProject`, so no full global sort is needed.
 
-Spark 3.x uses Apache Arrow for efficient JVM-to-Python data transfer:
-- **Pandas UDFs:** Arrow-encoded data passed between JVM and Python subprocesses
-- **Zero-copy serialization:** Faster than Py4J (Java-to-Python serialization)
-- **Vectorized processing:** Python processes Arrow batches, not individual rows
+### Arrow and Python Data Transfer
+
+- Regular Python UDFs move rows between the JVM and Python worker processes using **pickle** serialization.
+- **Arrow** (opt-in via `spark.sql.execution.arrow.pyspark.enabled` in OSS; check Databricks defaults) makes `toPandas()`, `createDataFrame(pandas_df)`, and **pandas UDFs** far cheaper by sending columnar batches.
+- Data still crosses a process boundary, so it is **not zero-copy**. Py4J is only the control channel between the Python driver process and the JVM; row data does not travel through it.
+- Arrow transfer is about Python interop. It is not Spark's execution model.
 
 ### Whole-Stage Code Generation
 
-Spark 3.x uses whole-stage code generation to collapse multiple operators into a single function, reducing function call overhead:
+Whole-stage codegen (introduced in Spark 2.0) fuses a chain of pipelined operators into a single generated function, avoiding per-row virtual calls and intermediate materialization:
 
-```python
-# Instead of: scan -> filter -> project -> aggregate (5 separate function calls per row)
-# Whole-stage codegen: single generated function processes row through all operators
+```
+Without codegen:  scan -> filter -> project -> aggregate   (each operator processes rows separately)
+With codegen:     one generated function runs the whole pipeline over each row
 ```
 
-**In explain output:** Whole-stage codegen shows as `*` prefix on operators — the same symbol defined in Part 4's table above. Operators separated by an `Exchange` (shuffle) are always in different codegen stages, since codegen cannot span a shuffle boundary.
+**In explain output:** codegen shows as `*(n)` on operators, the same marker described in Part 4. Codegen cannot span an Exchange. It can also be skipped for some operators (e.g. Python UDFs) and for very wide schemas or oversized generated methods.
+
+### Row-Based vs Columnar
+
+Classic Spark execution is **row-based** with whole-stage codegen, plus a vectorized (batch) reader for Parquet/ORC. `ColumnarToRow` in a plan marks the conversion. **Photon** on Databricks is a native, vectorized, columnar execution engine.
 
 ---
 
 ## Part 7 — Common Performance Anti-Patterns
 
-### Anti-Pattern 1: Unnecessary Wide Transformations
+### Anti-Pattern 1: Global Sorts and Un-partitioned Windows
 
 ```python
-# Bad: Sort then take (sort is expensive)
-df.orderBy(F.col("timestamp").desc()).take(10)
+# Bad: full global sort with no need for one
+df.orderBy(F.col("timestamp").desc()).write.parquet("/tmp/x")
 
-# Better: Use broadcast and limit
+# Bad: window with NO partitionBy pulls every row into a single partition
 from pyspark.sql.window import Window
-df.withColumn("rn", F.row_number().over(Window.orderBy(F.col("timestamp").desc())) \\
-              ).filter(F.col("rn") <= 10).take(10)
+w = Window.orderBy(F.col("timestamp").desc())
+df.withColumn("rn", F.row_number().over(w)).filter("rn <= 10")
+
+# Good: orderBy + limit is planned as TakeOrderedAndProject
+# (each partition keeps only its top N, then results are merged)
+df.orderBy(F.col("timestamp").desc()).limit(10)
 ```
 
-### Anti-Pattern 2: Multiple Actions on Uncached Data
+For "top N per group", use `Window.partitionBy(group_col).orderBy(...)` so the work is distributed.
+
+### Anti-Pattern 2: Multiple Actions on Uncached, Expensive Data
 
 ```python
-# Bad: Reads source 3 times
+# Reads and recomputes the source for every action
 df.count()
 df.filter(F.col("amount") > 100).collect()
 df.select("region").distinct().collect()
 
-# Better: Cache once
+# If the upstream work is expensive and reused, cache once
 df_cached = df.cache()
-df_cached.count()   # Job 1
-df_cached.filter(F.col("amount") > 100).collect()  # Job 2 (uses cache)
-df_cached.select("region").distinct().collect()   # Job 3 (uses cache)
+df_cached.count()                                             # Job 1: populates cache
+df_cached.filter(F.col("amount") > 100).collect()             # Job 2: uses cache
+df_cached.select("region").distinct().collect()               # Job 3: uses cache
 ```
 
-### Anti-Pattern 3: Selecting All Columns Before Filter
+Caching is not free: it uses memory/disk, and it only helps if the data is actually reused.
+
+### Anti-Pattern 3: Reading All Columns
 
 ```python
-# Bad: Reads all columns, then filters
+# Bad: SELECT * / carrying every column blocks effective column pruning
 df = spark.read.parquet("/data/")
 df.filter(F.col("status") == "active").select("*")
 
-# Better: Push column selection before filter (if possible)
-df = spark.read.parquet("/data/").select("status", "region", "amount") \\
-              .filter(F.col("status") == "active")
+# Better: select only what you need
+df = (
+    spark.read.parquet("/data/")
+    .select("status", "region", "amount")
+    .filter(F.col("status") == "active")
+)
 ```
 
-Catalyst often pushes column selection and simple, deterministic filters automatically (column pruning, predicate pushdown — Part 1), but explicit control still helps when a source doesn't support pushdown or the filter depends on something Catalyst can't reason about (a UDF, for example).
+The **order** of `select` and `filter` doesn't matter to Catalyst, which pushes both down automatically. What matters is whether you need all columns at all. Explicit control still helps when a source doesn't support pushdown or when the filter involves something Catalyst can't reason about (e.g. a Python UDF).
 
 ---
 
 ## Cross-References
 
-- **Day 4:** Architecture — Jobs/Stages/Tasks hierarchy established here
-- **Day 6:** Shuffle — what happens at the Exchange boundary between Stages
-- **Day 7:** Memory — execution memory used during aggregation
-- **Day 8:** Spark UI — see the physical plan visually in Query Profile
-- **Day 3:** SQL Transformations — how joins and aggregations create stage boundaries
+- **Day 4:** Architecture, the Jobs/Stages/Tasks hierarchy established there
+- **Day 6:** Shuffle, what happens at the Exchange boundary between stages
+- **Day 7:** Memory, execution memory used during aggregation
+- **Day 8:** Spark UI, seeing the physical plan visually in Query Profile
+- **Day 3:** SQL Transformations, how joins and aggregations create stage boundaries
